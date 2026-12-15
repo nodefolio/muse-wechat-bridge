@@ -43,9 +43,16 @@ else
     cd "$CODE"
     WECHAT_BRIDGE_DIR="$DATA" nohup .venv/bin/python -m wechat_bridge serve >> "$DATA/state/serve.log" 2>&1 &
     disown 2>/dev/null || true
-    sleep 3
+    # pidfile 写入需要等 Python 启动，单次 3 秒检查容易误判；最多等约 15 秒
     newpid=""
-    [ -f "$PIDFILE" ] && newpid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    for i in 1 2 3 4 5; do
+      sleep 3
+      [ -f "$PIDFILE" ] && newpid="$(cat "$PIDFILE" 2>/dev/null || true)"
+      if [ -n "$newpid" ] && kill -0 "$newpid" 2>/dev/null; then
+        break
+      fi
+      newpid=""
+    done
     if [ -n "$newpid" ] && kill -0 "$newpid" 2>/dev/null; then
       log "serve 重启成功 pid=$newpid"
       reason="serve 已自动重启"
