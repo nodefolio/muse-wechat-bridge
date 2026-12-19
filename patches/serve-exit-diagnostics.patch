@@ -1,0 +1,240 @@
+diff --git a/wechat_bridge/serve.py b/wechat_bridge/serve.py
+index 2aa9c92..db43f36 100644
+--- a/wechat_bridge/serve.py
++++ b/wechat_bridge/serve.py
+@@ -6,9 +6,13 @@
+ 不再等 getupdates 长轮询（45s）返回才发，解决回复延迟问题。
+ """
+ 
++import faulthandler
+ import os
++import signal
++import sys
+ import threading
+ import time
++import traceback
+ 
+ from .ilink import (
+     ITEM_IMAGE, ITEM_VIDEO, ITEM_FILE, ITEM_VOICE,
+@@ -170,16 +174,99 @@ def _flush_loop(store, baseurl, token, stop_event):
+             print("outbox flush 线程出错: %s" % e, flush=True)
+ 
+ 
++class _SignalExit(BaseException):
++    """收到终止信号时跳出主循环，以便记录退出诊断日志。"""
++
++    def __init__(self, signum):
++        self.signum = signum
++        try:
++            self.signame = signal.Signals(signum).name
++        except ValueError:
++            self.signame = str(signum)
++        super().__init__(self.signame)
++
++
++def _ts():
++    return time.strftime("%Y-%m-%d %H:%M:%S")
++
++
++def _format_poll_state(state):
++    parts = [
++        "status=%s" % state.get("status", "none"),
++        "ret=%s" % state.get("ret"),
++        "errcode=%s" % state.get("errcode"),
++        "msgs=%s" % state.get("msg_count"),
++        "consec_failures=%s" % state.get("consec_failures", 0),
++        "timeout=%s" % state.get("poll_timeout"),
++        "started=%s" % state.get("started_at", "-"),
++        "finished=%s" % state.get("finished_at", "-"),
++    ]
++    if state.get("error"):
++        parts.append("error=%s" % state["error"])
++    return " ".join(parts)
++
++
+ def run(store, baseurl, token, owner_id):
+     """常驻收发主循环。返回 0 正常退出，1 异常退出。"""
+-    atomic_write_text(store.pid_path, str(os.getpid()))
++    try:
++        faulthandler.enable(file=sys.stderr, all_threads=True)
++    except Exception:
++        pass
++    pid = os.getpid()
++    ppid = os.getppid()
++    try:
++        pgid = os.getpgrp()
++    except OSError:
++        pgid = -1
++    stale_pid = ""
++    if os.path.exists(store.pid_path):
++        try:
++            with open(store.pid_path, encoding="utf-8") as f:
++                stale_pid = f.read().strip()
++        except OSError:
++            stale_pid = "?"
++    atomic_write_text(store.pid_path, str(pid))
+     buf = ""
+     if os.path.exists(store.buf_path):
+         with open(store.buf_path, encoding="utf-8") as f:
+             buf = f.read().strip()
+-    print("serve 启动，监听用户 %s 的消息…" % owner_id, flush=True)
++    stale_note = (" (发现残留 pidfile=%s，上次可能被 SIGKILL/OOM 强杀)" % stale_pid
++                  if stale_pid else "")
++    print("[%s] serve 启动，监听用户 %s 的消息… pid=%d ppid=%d pgid=%d%s"
++          % (_ts(), owner_id, pid, ppid, pgid, stale_note), flush=True)
+     consec_failures = 0
+     poll_timeout = 45
++    started_mono = time.monotonic()
++    exit_reason = "unknown"
++    exit_code = None
++    last_poll = {
++        "status": "none",
++        "ret": None,
++        "errcode": None,
++        "msg_count": None,
++        "consec_failures": 0,
++        "poll_timeout": poll_timeout,
++        "started_at": "-",
++        "finished_at": "-",
++        "error": "",
++    }
++    prev_handlers = {}
++    if threading.current_thread() is threading.main_thread():
++        def _on_signal(signum, _frame):
++            raise _SignalExit(signum)
++
++        for sig_name in ("SIGTERM", "SIGHUP", "SIGQUIT"):
++            sig = getattr(signal, sig_name, None)
++            if sig is None:
++                continue
++            try:
++                prev = signal.getsignal(sig)
++                if prev == signal.SIG_IGN:
++                    continue  # 保留 nohup 等对 SIGHUP 的忽略设置
++                prev_handlers[sig] = prev
++                signal.signal(sig, _on_signal)
++            except (OSError, ValueError):
++                pass
+     stop_event = threading.Event()
+     flush_thread = threading.Thread(target=_flush_loop,
+                                     args=(store, baseurl, token, stop_event),
+@@ -188,20 +275,45 @@ def run(store, baseurl, token, owner_id):
+     try:
+         while True:
+             if os.path.exists(store.needs_relogin_path):
++                exit_reason = "needs_relogin_file"
++                exit_code = 1
+                 print("NEEDS_RELOGIN 存在，退出 serve。", flush=True)
+                 return 1
+             url = baseurl + "/ilink/bot/getupdates"
+             body = {"get_updates_buf": buf, "base_info": {"channel_version": "2.4.8", "bot_agent": "Muse"}}
++            last_poll.update({
++                "status": "in_flight",
++                "started_at": _ts(),
++                "finished_at": "in_flight",
++                "poll_timeout": poll_timeout,
++                "consec_failures": consec_failures,
++                "error": "",
++            })
+             try:
+                 resp = http_json("POST", url, auth_headers(token), body, timeout=poll_timeout)
+             except Exception as e:
+                 consec_failures += 1
++                last_poll.update({
++                    "status": "error",
++                    "finished_at": _ts(),
++                    "consec_failures": consec_failures,
++                    "error": "%s: %s" % (type(e).__name__, str(e)[:200]),
++                })
+                 delay = 30 if consec_failures >= 3 else 2
+                 print("getupdates 出错，%d 秒后重试 (连续失败 %d 次): %s"
+                       % (delay, consec_failures, e), flush=True)
+                 time.sleep(delay)
+                 continue
+             consec_failures = 0
++            last_poll.update({
++                "status": "ok",
++                "finished_at": _ts(),
++                "ret": resp.get("ret") if isinstance(resp, dict) else type(resp).__name__,
++                "errcode": resp.get("errcode") if isinstance(resp, dict) else None,
++                "msg_count": len(resp.get("msgs") or []) if isinstance(resp, dict) else None,
++                "consec_failures": 0,
++                "error": "",
++            })
+             try:
+                 suggested = int(resp.get("longpolling_timeout_ms") or 0)
+                 if suggested > 0:
+@@ -212,13 +324,27 @@ def run(store, baseurl, token, owner_id):
+                 resp = {}
+             if is_token_invalid(resp):
+                 # -14 也可能是限流：先暂停 5 分钟重试一次，仍失败才判 token 死亡
++                last_poll["status"] = "token_invalid_retry"
+                 print("收到 -14，暂停 5 分钟后重试一次…", flush=True)
+                 time.sleep(300)
+                 try:
+                     resp = http_json("POST", url, auth_headers(token), body, timeout=poll_timeout)
+-                except Exception:
++                except Exception as e:
++                    last_poll.update({
++                        "status": "token_invalid_retry_error",
++                        "finished_at": _ts(),
++                        "error": "%s: %s" % (type(e).__name__, str(e)[:200]),
++                    })
+                     resp = {}
+                 if is_token_invalid(resp):
++                    last_poll.update({
++                        "status": "token_invalid",
++                        "finished_at": _ts(),
++                        "ret": resp.get("ret"),
++                        "errcode": resp.get("errcode"),
++                    })
++                    exit_reason = "token_invalid(-14)"
++                    exit_code = 1
+                     mark_needs_relogin(store, "getupdates 返回 -14，token 失效")
+                     print("token 确认失效，已写 NEEDS_RELOGIN 标记，退出。", flush=True)
+                     return 1
+@@ -233,11 +359,42 @@ def run(store, baseurl, token, owner_id):
+                     print("处理消息出错: %s" % e, flush=True)
+             # outbox 发送由独立 flush 线程负责（每 5 秒），主循环不再调用
+     except KeyboardInterrupt:
++        exit_reason = "KeyboardInterrupt(SIGINT)"
++        exit_code = 0
+         print("收到中断，退出 serve。", flush=True)
+         return 0
++    except _SignalExit as e:
++        exit_reason = "signal:%s(%d)" % (e.signame, e.signum)
++        exit_code = 128 + e.signum
++        return exit_code
++    except SystemExit as e:
++        exit_reason = "SystemExit(%r)" % (e.code,)
++        exit_code = e.code if isinstance(e.code, int) else 1
++        raise
++    except BaseException as e:
++        exit_reason = "exception:%s: %s" % (type(e).__name__, e)
++        exit_code = 1
++        traceback.print_exc()
++        sys.stderr.flush()
++        raise
+     finally:
+         stop_event.set()
++        uptime = time.monotonic() - started_mono
++        print("[%s] serve 退出 pid=%d uptime=%.1fs exit_code=%s reason=%s last_getupdates={%s}"
++              % (_ts(), pid, uptime, exit_code, exit_reason, _format_poll_state(last_poll)),
++              flush=True)
++        for sig, prev in prev_handlers.items():
++            try:
++                signal.signal(sig, prev)
++            except (OSError, ValueError):
++                pass
+         try:
+-            os.remove(store.pid_path)
++            with open(store.pid_path, encoding="utf-8") as f:
++                cur_pid = f.read().strip()
+         except OSError:
+-            pass
++            cur_pid = None
++        if cur_pid == str(pid):
++            try:
++                os.remove(store.pid_path)
++            except OSError:
++                pass
